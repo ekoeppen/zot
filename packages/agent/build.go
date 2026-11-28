@@ -947,6 +947,8 @@ func readUserSystemPrompt(zotHome string) string {
 // default file is created or required: zot only includes files that
 // already exist. Global instructions ($ZOT_HOME/AGENTS.md) come first,
 // followed by project instructions from the filesystem root down to cwd.
+// In cwd itself, ./.zot/AGENTS.md is checked first and, if present,
+// takes precedence over ./AGENTS.md.
 func loadAgentsContext(cwd, zotHome string) []ContextFile {
 	var files []ContextFile
 	seen := map[string]bool{}
@@ -972,17 +974,18 @@ func loadAgentsContext(cwd, zotHome string) []ContextFile {
 		seen[path] = true
 		files = append(files, ContextFile{Path: path, Content: content})
 	}
-	addFirstFromDir := func(dir string) {
+	addFirstFromDir := func(dir string) bool {
 		if dir == "" {
-			return
+			return false
 		}
 		for _, name := range []string{"AGENTS.md", "AGENTS.MD"} {
 			path := filepath.Join(dir, name)
-			if _, err := os.Stat(path); err == nil {
+			if info, err := os.Stat(path); err == nil && !info.IsDir() {
 				add(path)
-				return
+				return true
 			}
 		}
+		return false
 	}
 
 	addFirstFromDir(zotHome)
@@ -1001,6 +1004,9 @@ func loadAgentsContext(cwd, zotHome string) []ContextFile {
 			}
 		}
 		for i := len(dirs) - 1; i >= 0; i-- {
+			if i == 0 && addFirstFromDir(filepath.Join(dirs[i], ".zot")) {
+				continue
+			}
 			addFirstFromDir(dirs[i])
 		}
 	}

@@ -63,6 +63,77 @@ func TestReadAgentsContextLoadsGlobalAndAncestors(t *testing.T) {
 	}
 }
 
+func TestReadAgentsContextPrefersDotZotInCwdOnly(t *testing.T) {
+	root := t.TempDir()
+	zotHome := filepath.Join(root, "zot-home")
+	project := filepath.Join(root, "repo")
+	nested := filepath.Join(project, "packages", "app")
+	if err := os.MkdirAll(zotHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, ".zot"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(nested, ".zot"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(zotHome, "AGENTS.md"), []byte("global rule"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, ".zot", "AGENTS.md"), []byte("ignored ancestor dot-zot rule"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, "AGENTS.md"), []byte("repo rule"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, ".zot", "AGENTS.md"), []byte("cwd dot-zot rule"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "AGENTS.md"), []byte("ignored cwd rule"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	files := loadAgentsContext(nested, zotHome)
+	wantPaths := []string{
+		filepath.Join(zotHome, "AGENTS.md"),
+		filepath.Join(project, "AGENTS.md"),
+		filepath.Join(nested, ".zot", "AGENTS.md"),
+	}
+	if len(files) != len(wantPaths) {
+		t.Fatalf("loaded %d context files, want %d: %#v", len(files), len(wantPaths), files)
+	}
+	for idx, want := range wantPaths {
+		if files[idx].Path != want {
+			t.Fatalf("context file %d path = %q, want %q", idx, files[idx].Path, want)
+		}
+	}
+
+	got := formatAgentsContext(files)
+	for _, unwanted := range []string{"ignored ancestor dot-zot rule", "ignored cwd rule"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("unexpected content %q in:\n%s", unwanted, got)
+		}
+	}
+}
+
+func TestReadAgentsContextEmptyDotZotSuppressesCwdAgents(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cwd, ".zot"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, ".zot", "AGENTS.md"), []byte("   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "AGENTS.md"), []byte("cwd rule"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	files := loadAgentsContext(cwd, t.TempDir())
+	if len(files) != 0 {
+		t.Fatalf("expected no context files, got %#v", files)
+	}
+}
+
 func TestReadAgentsContextMissingFilesIsEmpty(t *testing.T) {
 	files := loadAgentsContext(t.TempDir(), t.TempDir())
 	if len(files) != 0 {

@@ -361,7 +361,7 @@ Use `AGENTS.md` to give zot standing instructions that layer **on top of** the d
 zot discovers `AGENTS.md` files automatically at startup and loads them in this order:
 
 1. `$ZOT_HOME/AGENTS.md` (global, machine-wide instructions that apply to every project).
-2. Every `AGENTS.md` from the filesystem root down to the current working directory. More specific (deeper) files may override earlier ones. This includes `~/AGENTS.md` when the working directory is inside your home directory.
+2. Every `AGENTS.md` from the filesystem root down to the current working directory. More specific (deeper) files may override earlier ones. This includes `~/AGENTS.md` when the working directory is inside your home directory. In the current working directory itself, `./.zot/AGENTS.md` is checked first and, if present, is used instead of `./AGENTS.md`.
 
 All discovered files are appended to the prompt in that order, so a global baseline can be refined per project. To list the active .zot agent, loaded context paths, extensions, and user-installed skills above the interactive transcript, enable **show loaded resources at startup** in `/settings`. The agent section appears only for `zot run`, the setting is off by default, built-in skills are omitted, and the displayed lists are not sent to the model or stored in the session transcript.
 
@@ -376,6 +376,7 @@ Treat questions and discussions as requests for explanation. Do not edit files o
 | Mechanism | Scope | Effect |
 |---|---|---|
 | `$ZOT_HOME/AGENTS.md` | global, every run | appended to the default prompt |
+| `./.zot/AGENTS.md` (cwd only, overrides `./AGENTS.md`) | project (zot-specific) | appended to the default prompt |
 | `./AGENTS.md` (and parent dirs) | project | appended to the default prompt |
 | `$ZOT_HOME/SYSTEM.md` | global, every run | replaces the built-in identity and zot-docs guidance |
 | `--append-system-prompt <text>` | single run | appends for one invocation (repeatable) |
