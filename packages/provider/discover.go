@@ -213,7 +213,7 @@ func DiscoverGoogleNamed(ctx context.Context, providerID, apiKey, baseURL string
 			if custom {
 				model.API = "google"
 				model.BaseURL = strings.TrimRight(baseURL, "/")
-				model.Reasoning = strings.Contains(id, "gemini-2.5") || strings.Contains(id, "gemini-3")
+				model.Reasoning = strings.Contains(id, "gemini-2.5") || strings.Contains(id, "gemini-3") || strings.Contains(id, "gemini-4")
 			}
 			out = append(out, model)
 		}

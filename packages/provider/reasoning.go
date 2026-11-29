@@ -55,6 +55,9 @@ func defaultReasoningLevels(model Model) []string {
 	if alwaysOnAdaptiveThinking(id) || miniMaxFlash(model) {
 		return []string{"low", "medium", "high", "xhigh", "max"}
 	}
+	if (model.API == "google" || model.Provider == "google" || model.Provider == "google-vertex") && strings.Contains(id, "gemini-4") {
+		return []string{"", "low", "medium", "high", "xhigh"}
+	}
 	if (model.API == "google" || model.Provider == "google" || model.Provider == "google-vertex") && strings.Contains(id, "gemini-3") {
 		if strings.Contains(id, "-pro") {
 			return []string{"", "low", "high"}

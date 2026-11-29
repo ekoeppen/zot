@@ -223,3 +223,95 @@ func TestVertexConfigRejectsBadType(t *testing.T) {
 		t.Fatal("expected error for unknown credential type")
 	}
 }
+
+func TestVertexGeminiUserModelAndThinking(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "test-proj")
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "global")
+	t.Setenv("GOOGLE_CLOUD_API_KEY", "test-key")
+
+	SetLiveModels(nil)
+	t.Cleanup(func() { SetLiveModels(nil) })
+	SetUserModels([]Model{{
+		Provider:      "google-vertex",
+		ID:            "gemini-4-hydrogen",
+		DisplayName:   "Gemini 4 Hydrogen (Vertex)",
+		Reasoning:     true,
+		ContextWindow: 1048576,
+		MaxOutput:     65536,
+		Source:        "user",
+	}})
+
+	client := NewVertex("", "")
+	router := client.(*renamedClient).inner.(*vertexModelRouter)
+	gem := router.gemini.(*geminiClient)
+	if gem.Name() != "google-vertex" {
+		t.Fatalf("gemini inner Name() = %q, want google-vertex", gem.Name())
+	}
+
+	var gotBodies [][]byte
+	gem.http = &http.Client{
+		Transport: &vertexTransport{
+			cfg: &vertexConfig{project: "test-proj", location: "global", apiKey: "test-key"},
+			inner: vertexRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, _ := io.ReadAll(req.Body)
+				gotBodies = append(gotBodies, body)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n")),
+				}, nil
+			}),
+		},
+	}
+
+	for _, level := range []string{"low", "medium", "high", "xhigh", "off"} {
+		events, err := client.Stream(context.Background(), Request{
+			Model:     "gemini-4-hydrogen",
+			Reasoning: level,
+			Messages:  []Message{{Role: RoleUser, Content: []Content{TextBlock{Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Stream(%q): %v", level, err)
+		}
+		var startProvider string
+		for ev := range events {
+			if s, ok := ev.(EventStart); ok {
+				startProvider = s.Provider
+			}
+		}
+		if startProvider != "google-vertex" {
+			t.Fatalf("EventStart.Provider = %q, want google-vertex", startProvider)
+		}
+	}
+
+	wantLevels := []string{"LOW", "MEDIUM", "HIGH", "XHIGH", ""}
+	if len(gotBodies) != len(wantLevels) {
+		t.Fatalf("requests = %d, want %d", len(gotBodies), len(wantLevels))
+	}
+	for i, want := range wantLevels {
+		var payload struct {
+			GenerationConfig struct {
+				MaxOutputTokens int `json:"maxOutputTokens"`
+				ThinkingConfig  *struct {
+					IncludeThoughts bool   `json:"includeThoughts"`
+					ThinkingLevel   string `json:"thinkingLevel"`
+				} `json:"thinkingConfig"`
+			} `json:"generationConfig"`
+		}
+		if err := json.Unmarshal(gotBodies[i], &payload); err != nil {
+			t.Fatalf("unmarshal body %d: %v", i, err)
+		}
+		if payload.GenerationConfig.MaxOutputTokens != 65536 {
+			t.Errorf("body %d: maxOutputTokens = %d, want 65536", i, payload.GenerationConfig.MaxOutputTokens)
+		}
+		if want == "" {
+			if payload.GenerationConfig.ThinkingConfig != nil {
+				t.Errorf("body %d (off): unexpected thinkingConfig %+v", i, payload.GenerationConfig.ThinkingConfig)
+			}
+			continue
+		}
+		if payload.GenerationConfig.ThinkingConfig == nil || payload.GenerationConfig.ThinkingConfig.ThinkingLevel != want {
+			t.Errorf("body %d: thinkingConfig = %+v, want level %q", i, payload.GenerationConfig.ThinkingConfig, want)
+		}
+	}
+}

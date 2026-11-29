@@ -153,13 +153,14 @@ func (c *geminiClient) buildRequest(req Request) (*gemRequest, string, error) {
 		// Not in the catalog — still allow custom ids by falling back
 		// to defaults so users can point at unreleased models or
 		// alternate base URLs.
+		idLower := strings.ToLower(req.Model)
 		m = Model{
 			Provider:      c.Name(),
 			API:           "google",
 			ID:            req.Model,
 			ContextWindow: 1_000_000,
 			MaxOutput:     8192,
-			Reasoning:     strings.Contains(req.Model, "2.5") || strings.Contains(req.Model, "3"),
+			Reasoning:     strings.Contains(idLower, "2.5") || strings.Contains(idLower, "3") || strings.Contains(idLower, "gemini-4"),
 		}
 	}
 
@@ -460,6 +461,24 @@ func convertGemToolResultParts(blocks []Content) []gemPart {
 func geminiThinkingConfig(modelID, level string) *gemThinkingConfig {
 	level = NormalizeReasoning(level)
 	id := strings.ToLower(modelID)
+
+	// Gemini 4.x: enum-based thinkingLevel (LOW/MEDIUM/HIGH/XHIGH).
+	if strings.Contains(id, "gemini-4") {
+		var lvl string
+		switch level {
+		case "minimum", "low":
+			lvl = "LOW"
+		case "medium":
+			lvl = "MEDIUM"
+		case "high":
+			lvl = "HIGH"
+		case "xhigh", "max":
+			lvl = "XHIGH"
+		default:
+			return nil
+		}
+		return &gemThinkingConfig{IncludeThoughts: true, ThinkingLevel: lvl}
+	}
 
 	// Gemini 3.x: enum-based thinkingLevel. Pro can't go below LOW.
 	if strings.Contains(id, "gemini-3") {

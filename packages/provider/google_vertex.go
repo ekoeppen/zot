@@ -374,8 +374,9 @@ func NewVertex(_ string, _ string) Client {
 		baseHost = cfg.location + "-aiplatform.googleapis.com"
 	}
 	geminiInner := &geminiClient{
-		apiKey:  "vertex-placeholder", // overwritten by transport
-		baseURL: "https://" + baseHost,
+		providerName: "google-vertex",
+		apiKey:       "vertex-placeholder", // overwritten by transport
+		baseURL:      "https://" + baseHost,
 		http: &http.Client{
 			Transport: &vertexTransport{inner: http.DefaultTransport, cfg: cfg},
 			Timeout:   0,

@@ -329,6 +329,12 @@ func TestGeminiThinkingConfig(t *testing.T) {
 		wantLvl string
 		wantBud int
 	}{
+		{"gemini-4-hydrogen", "minimum", "LOW", 0},
+		{"gemini-4-hydrogen", "low", "LOW", 0},
+		{"gemini-4-hydrogen", "medium", "MEDIUM", 0},
+		{"gemini-4-hydrogen", "high", "HIGH", 0},
+		{"gemini-4-hydrogen", "xhigh", "XHIGH", 0},
+		{"gemini-4-hydrogen", "max", "XHIGH", 0},
 		{"gemini-3-pro", "low", "LOW", 0},
 		{"gemini-3-pro", "medium", "HIGH", 0}, // Pro can't go below LOW; medium → HIGH
 		{"gemini-3-flash", "medium", "MEDIUM", 0},
