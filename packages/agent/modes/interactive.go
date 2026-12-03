@@ -2547,6 +2547,13 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 		if act.Renamed {
 			i.mu.Lock()
 			i.programNameLoaded = false
+			i.statusErr = ""
+			i.mu.Unlock()
+		}
+		if act.RenameErr != nil {
+			i.mu.Lock()
+			i.statusErr = "rename session: " + act.RenameErr.Error()
+			i.statusOK = ""
 			i.mu.Unlock()
 		}
 		if act.Select {

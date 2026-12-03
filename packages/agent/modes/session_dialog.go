@@ -35,11 +35,12 @@ type sessionDialog struct {
 
 // sessionDialogAction is returned by HandleKey.
 type sessionDialogAction struct {
-	Select  bool
-	Delete  bool
-	Path    string
-	Close   bool
-	Renamed bool
+	Select    bool
+	Delete    bool
+	Path      string
+	Close     bool
+	Renamed   bool
+	RenameErr error
 }
 
 func newSessionDialog() *sessionDialog { return &sessionDialog{} }
@@ -280,7 +281,11 @@ func (d *sessionDialog) HandleKey(k tui.Key) sessionDialogAction {
 			title := strings.TrimSpace(d.rename)
 			if title != "" && d.cursor < len(d.sessions) {
 				path := d.sessions[d.cursor].Path
-				_ = core.RenameSession(path, title)
+				if err := core.RenameSession(path, title); err != nil {
+					d.renaming = false
+					d.rename = ""
+					return sessionDialogAction{RenameErr: err}
+				}
 				d.sessions[d.cursor].Title = title
 			}
 			d.renaming = false
