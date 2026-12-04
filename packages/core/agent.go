@@ -379,6 +379,26 @@ func (a *Agent) SetMessages(msgs []provider.Message) {
 	a.rev++
 }
 
+// ResetTranscript clears the in-memory transcript, drains queued messages,
+// resets per-turn usage, and notifies OnTranscriptCompacted with an empty
+// slice so persisted sessions record a clean empty checkpoint while retaining
+// earlier rows for audit.
+func (a *Agent) ResetTranscript() {
+	a.mu.Lock()
+	a.messages = nil
+	a.toolState = readToolState(nil)
+	a.resetStartLocked()
+	a.rev++
+	onCompacted := a.OnTranscriptCompacted
+	a.mu.Unlock()
+
+	a.DrainQueuedMessages()
+	a.SeedLastTurnUsage(provider.Usage{})
+	if onCompacted != nil {
+		onCompacted([]provider.Message{})
+	}
+}
+
 // AppendUserContext adds a user-role message to the transcript without
 // starting a model turn. Hosts use it for context gathered outside the agent
 // loop, such as the output of an explicitly invoked shell command.

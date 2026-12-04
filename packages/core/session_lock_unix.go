@@ -16,3 +16,14 @@ func lockSessionFile(f *os.File) error {
 	}
 	return err
 }
+
+// removeSessionLock unlinks the lock sidecar while still holding the flock,
+// then closes the descriptor. Callers must only invoke this after the
+// corresponding session file has been removed.
+func removeSessionLock(lock *os.File) {
+	if lock == nil {
+		return
+	}
+	_ = os.Remove(lock.Name())
+	_ = lock.Close()
+}

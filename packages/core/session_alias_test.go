@@ -270,3 +270,60 @@ func TestClosingOldSessionCannotDeleteReusedAlias(t *testing.T) {
 		t.Fatalf("stale Close released current lease: %v", err)
 	}
 }
+
+func TestSessionLockSidecarCleanup(t *testing.T) {
+	root, cwd := t.TempDir(), t.TempDir()
+
+	// 1. Closing an empty fresh session removes both the transcript and its lock.
+	s, err := NewSession(root, cwd, "test", "model", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyPath := s.Path
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(emptyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty session not removed: %v", err)
+	}
+	if _, err := os.Stat(emptyPath + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty session lock not removed: %v", err)
+	}
+
+	// 2. DeleteSession removes both the transcript and its lock.
+	persisted, _, _, err := OpenNamedSession(root, cwd, "to-delete", "test", "model", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := persisted.AppendMessage(aliasTestMessage()); err != nil {
+		t.Fatal(err)
+	}
+	persistedPath := persisted.Path
+	if err := persisted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteSession(persistedPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(persistedPath + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted session lock not removed: %v", err)
+	}
+
+	// 3. PruneEmptySessions removes orphaned .jsonl.lock files without touching active sessions.
+	active, _, _, err := OpenNamedSession(root, cwd, "still-open", "test", "model", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	orphanLock := filepath.Join(SessionsDir(root, cwd), "named-orphan.jsonl.lock")
+	if err := os.WriteFile(orphanLock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	PruneEmptySessions(root, cwd)
+	if _, err := os.Stat(orphanLock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan lock not pruned: %v", err)
+	}
+	if _, err := os.Stat(active.Path + ".lock"); err != nil {
+		t.Fatalf("active session lock removed: %v", err)
+	}
+}

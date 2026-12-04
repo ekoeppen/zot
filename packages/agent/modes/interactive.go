@@ -21,6 +21,7 @@ import (
 	"github.com/patriceckhart/zot/packages/agent/skills"
 	"github.com/patriceckhart/zot/packages/agent/swarm"
 	"github.com/patriceckhart/zot/packages/agent/tools"
+	"github.com/patriceckhart/zot/packages/agent/topics"
 	"github.com/patriceckhart/zot/packages/core"
 	"github.com/patriceckhart/zot/packages/provider"
 	"github.com/patriceckhart/zot/packages/provider/auth"
@@ -284,6 +285,11 @@ type InteractiveConfig struct {
 	// callback returns the new agent message slice so the TUI can invalidate.
 	LoadSession func(path string) error
 
+	// OpenNamedSession resumes or creates a named session alias in the same
+	// working directory. Used by topics so each topic reuses a single named
+	// session (topic-<slug>). Nil when persistence is disabled.
+	OpenNamedSession func(name, providerName, model string) error
+
 	// ChangeCWD switches the running zot session's working directory
 	// to path. The host closes the current session, rebuilds the
 	// agent so tools / AGENTS.md / sandbox bind to the new cwd, and
@@ -316,6 +322,25 @@ type InteractiveConfig struct {
 	// closes; without a flush hook, /session export writes a
 	// file that only has the meta row.
 	FlushSession func()
+
+	// TopicStore enables /topic commands and topic-centric persistence under .topics/.
+	TopicStore *topics.Store
+
+	// InitialTopic activates a topic at startup (set by --topic or -c).
+	InitialTopic               string
+	InitialTopicResumedSession string
+	InitialTopicResumedTurns   int
+
+	// FindSessionByID locates a persisted session file for cwd by its UUID.
+	FindSessionByID func(id string) string
+
+	// SetTopicRuntime updates the agent's system prompt and tool registry when
+	// activating, refreshing, or deactivating (relPath == "") a topic.
+	SetTopicRuntime func(ctx context.Context, relPath string) error
+
+	// TopicSave relays the current session buffer into relPath, resets the
+	// buffer, and clears state.md's session reference.
+	TopicSave func(ctx context.Context, relPath string) error
 
 	// PersistModel is called whenever the user switches model or provider.
 	// It should update config.json and (if there's an active session)
@@ -595,6 +620,10 @@ type Interactive struct {
 	mcpDialog         *mcpManagerDialog
 	rescueDialog      *rescueDialog
 	sessionDialog     *sessionDialog
+	topicDialog       topicDialog
+	activeTopic       string
+	activeTopicMode   string
+	topicBannerMD     string
 	swarmDialog       *swarmDialog
 	jumpDialog        *jumpDialog
 	btwDialog         *btwDialog
@@ -844,6 +873,15 @@ func NewInteractive(cfg InteractiveConfig) *Interactive {
 		i.applyAutoSwarmTool(true)
 	}
 	i.applyOpenRouterServerTools(i.openRouterServerToolsEnabled())
+	if cfg.TopicStore != nil && cfg.InitialTopic != "" {
+		if info, err := cfg.TopicStore.Get(cfg.InitialTopic); err == nil {
+			i.activeTopic = info.Path
+			i.activeTopicMode = info.Mode
+			if card, err := topics.FormatSummaryCard(cfg.TopicStore, info.Path, cfg.InitialTopicResumedSession, cfg.InitialTopicResumedTurns); err == nil {
+				i.topicBannerMD = card
+			}
+		}
+	}
 	return i
 }
 
@@ -1251,6 +1289,11 @@ func (i *Interactive) buildChatLocked(cols int) []string {
 	// whole bottom band shrinking and shifting chat lines around.
 	i.liveBlock = nil
 	chat := i.view.Build(cols)
+	if i.topicBannerMD != "" {
+		bannerLines := renderTopicSummaryLines(i.topicBannerMD, i.cfg.Theme, cols)
+		bannerLines = append(bannerLines, "")
+		chat = append(bannerLines, chat...)
+	}
 
 	// /help block: appended to the transcript so it appears at the
 	// bottom of the chat area (right above the status bar / editor).
@@ -1465,6 +1508,16 @@ func (i *Interactive) redraw() {
 		dialog = i.mcpDialog.Render(i.cfg.Theme, cols)
 	case i.rescueDialog.Active():
 		dialog = i.rescueDialog.Render(i.cfg.Theme, cols)
+	case i.topicDialog.Active():
+		avail := rows - 10
+		if avail < 3 {
+			avail = 3
+		}
+		if avail > 12 {
+			avail = 12
+		}
+		i.topicDialog.MaxRows = avail
+		dialog = i.topicDialog.Render(i.cfg.Theme, cols)
 	case i.sessionDialog.Active():
 		// Reserve rows for the editor (~3), status line (1-2),
 		// dialog chrome (header + hint + rule + indicators, ~5),
@@ -1579,6 +1632,9 @@ func (i *Interactive) redraw() {
 	i.fileSuggest.SetCWD(i.cfg.CWD)
 	mainInputFocused := len(dialog) == 0 || (i.confirmDialog.Active() && !i.confirmDialog.Focused() && !i.confirmChildActive())
 	if mainInputFocused && i.suggest.Active(currentInput) {
+		if strings.HasPrefix(strings.ToLower(currentInput), "/topic ") {
+			i.refreshTopicSuggestionsLocked()
+		}
 		suggest = i.suggest.Render(currentInput, i.cfg.Theme, cols)
 	} else if mainInputFocused && i.fileSuggest.Active(currentInput) {
 		suggest = i.fileSuggest.Render(currentInput, i.cfg.Theme, cols)
@@ -1665,6 +1721,7 @@ func (i *Interactive) redraw() {
 		FailedCompactions:   i.failedCompactionsSinceInput,
 		Telegram:            i.telegramBridge != nil && i.telegramBridge.Active(),
 		Execution:           i.executionTag(),
+		Topic:               i.topicStatusTagLocked(),
 		Cols:                cols,
 	})
 	inputStyle := tui.NormalizeInputStyle(i.cfg.TUIInputStyle)
@@ -2626,6 +2683,14 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 			i.applySettingChange(act)
 		}
 		i.invalidate()
+		return false
+	}
+	if i.topicDialog.Active() {
+		act := i.topicDialog.HandleKey(k)
+		i.invalidate()
+		if act.Select && act.Path != "" {
+			go i.activateTopic(ctx, act.Path, true)
+		}
 		return false
 	}
 	if i.sessionOpsDialog.Active() {
@@ -5104,6 +5169,8 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 		i.openSettingsDialog()
 	case "/sessions":
 		i.sessionDialog.Open(i.sessionsRoot(), i.cfg.CWD)
+	case "/topic":
+		i.handleTopicSlash(ctx, strings.TrimSpace(strings.TrimPrefix(cmd, parts[0])))
 	case "/jump":
 		i.openJumpDialog(parts[1:])
 	case "/btw":
@@ -6147,6 +6214,16 @@ func (i *Interactive) runCompact(parent context.Context, auto bool) {
 		i.mu.Unlock()
 		return
 	}
+	if auto {
+		i.mu.Lock()
+		useTopicSave := !i.continueAfterCompact && i.shouldAutoSaveActiveTopicLocked()
+		activeTopic := i.activeTopic
+		i.mu.Unlock()
+		if useTopicSave {
+			i.runAutoTopicSaveCompact(parent, activeTopic)
+			return
+		}
+	}
 	ctx, cancel := context.WithCancel(parent)
 	i.mu.Lock()
 	i.busy = true
@@ -6655,6 +6732,7 @@ func (i *Interactive) startTurnRun(parent context.Context, prompt string, images
 		if flush != nil {
 			flush()
 		}
+		i.recordActiveTopicSession(i.runCtx)
 		i.mu.Lock()
 		awaitingPre := i.awaitingStartupPre
 		// Pop the next queued message, if any, and relaunch.

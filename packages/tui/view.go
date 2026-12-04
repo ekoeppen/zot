@@ -2688,6 +2688,10 @@ type StatusBarParams struct {
 	// embedded execution and adds no tag.
 	Execution string
 
+	// Topic labels the currently active topic (e.g. "topic:sessions/memory (auto)").
+	// Empty when topic mode is off.
+	Topic string
+
 	Cols int // terminal width; drives right-alignment of cwd
 }
 
@@ -2828,6 +2832,9 @@ func StatusBar(p StatusBarParams) []string {
 	}
 	if p.Execution != "" {
 		tags += p.Execution + " "
+	}
+	if p.Topic != "" {
+		tags += p.Topic + " "
 	}
 	if tags != "" && cwd != "" {
 		cwd = tags + "- " + cwd

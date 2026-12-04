@@ -48,7 +48,8 @@ func aliasPath(root, cwd, name string) string {
 }
 
 // createAliasedFile reserves a name with exclusive creation while holding its
-// writer lock. Lock sidecars persist so waiters never lock different inodes.
+// writer lock. Lock sidecars are only unlinked while holding the lock, and
+// acquireSessionLock verifies the locked inode still matches the path.
 func createAliasedFile(root, cwd, name string) (*os.File, *os.File, string, error) {
 	if err := os.MkdirAll(SessionsDir(root, cwd), 0755); err != nil {
 		return nil, nil, "", err
@@ -114,36 +115,87 @@ func OpenNamedSession(root, cwd, name, providerName, model, version string) (*Se
 	return s, nil, true, err
 }
 
-func acquireSessionLock(path string) (*os.File, error) {
+func sessionLockPath(path string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		path = resolved
 	}
 	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, filepath.Base(path))+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	return filepath.Join(dir, filepath.Base(path)) + ".lock", nil
+}
+
+func acquireSessionLock(path string) (*os.File, error) {
+	lockPath, err := sessionLockPath(path)
 	if err != nil {
 		return nil, err
 	}
-	if err := lockSessionFile(lock); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("open session: %w", err)
+	for range 8 {
+		lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
+		}
+		if err := lockSessionFile(lock); err != nil {
+			lock.Close()
+			return nil, fmt.Errorf("open session: %w", err)
+		}
+		// Verify lockPath still refers to the inode we locked; another writer
+		// may have unlinked the lock sidecar while closing/deleting the session
+		// between our OpenFile and lockSessionFile calls.
+		fiLock, err := lock.Stat()
+		if err != nil {
+			lock.Close()
+			return nil, err
+		}
+		fiPath, err := os.Stat(lockPath)
+		if err != nil || !os.SameFile(fiLock, fiPath) {
+			lock.Close()
+			continue
+		}
+		return lock, nil
 	}
-	return lock, nil
+	return nil, fmt.Errorf("open session: %w", ErrSessionInUse)
 }
 
 func pruneEmptySession(path string) {
+	var lock *os.File
 	if sessionNeedsLock(path) {
-		lock, err := acquireSessionLock(path)
+		var err error
+		lock, err = acquireSessionLock(path)
 		if err != nil {
 			return
 		}
-		defer lock.Close()
 	}
+	removed := false
 	if sessionHasNoMessages(path) {
-		_ = os.Remove(path)
+		if err := os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
+			removed = true
+		}
 	}
+	if lock != nil {
+		if removed {
+			removeSessionLock(lock)
+		} else {
+			_ = lock.Close()
+		}
+	}
+}
+
+func pruneOrphanLock(lockPath string) {
+	sessionPath := strings.TrimSuffix(lockPath, ".lock")
+	if _, err := os.Stat(sessionPath); !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	lock, err := acquireSessionLock(sessionPath)
+	if err != nil {
+		return
+	}
+	if _, err := os.Stat(sessionPath); errors.Is(err, os.ErrNotExist) {
+		removeSessionLock(lock)
+		return
+	}
+	_ = lock.Close()
 }
 
 func sessionNeedsLock(path string) bool {

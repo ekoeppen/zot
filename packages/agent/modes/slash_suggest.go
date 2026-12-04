@@ -55,12 +55,23 @@ var slashCatalog = []slashCommand{
 	{Name: "/jail", Desc: "confine tools to the current directory"},
 	{Name: "/unjail", Desc: "allow tools to touch paths outside this directory"},
 	{Name: "/skills", Desc: "list discovered skills (SKILL.md files)"},
+	{Name: "/topic", Desc: "open topic picker or manage active topic (/topic <path|new|capture|off|mode|save|show|edit>)"},
 	{Name: "/swarm", Desc: "supervise background agents that share this working directory"},
 	{Name: "/reload-ext", Desc: "hot-reload all extensions (re-read manifests and respawn)"},
 	{Name: "/telegram", Desc: "connect, disconnect, or show status of the telegram bridge"},
 	{Name: "/settings", Desc: "open settings"},
 	{Name: "/clear", Desc: "clear the chat transcript"},
 	{Name: "/exit", Desc: "exit zot"},
+}
+
+var topicSlashCommands = []slashCommand{
+	{Name: "/topic new", Desc: "create a new topic folder under .topics/"},
+	{Name: "/topic capture", Desc: "turn the current unscoped session into a new topic in place"},
+	{Name: "/topic off", Desc: "disable topic mode (ephemeral session)"},
+	{Name: "/topic mode", Desc: "show or set update mode (auto|manual)"},
+	{Name: "/topic save", Desc: "relay session into topic and reset buffer"},
+	{Name: "/topic show", Desc: "display active topic summary and reload from disk"},
+	{Name: "/topic edit", Desc: "show path to topic.md (or state.md) for editing"},
 }
 
 var sessionSlashCommands = []slashCommand{
@@ -94,6 +105,7 @@ type slashSuggester struct {
 	// whether the editor is already in one autocomplete session so the
 	// interactive mode can refresh discovery once instead of every frame.
 	skills           []slashCommand
+	topics           []slashCommand
 	skillInputActive bool
 	fuzzySkills      bool
 
@@ -112,6 +124,17 @@ func (s *slashSuggester) SetExtra(cmds []slashCommand) {
 	sorted := append([]slashCommand(nil), cmds...)
 	sortSlashCommands(sorted)
 	s.extra = sorted
+}
+
+// SetTopicPaths replaces the dynamic /topic <path> completion entries.
+func (s *slashSuggester) SetTopicPaths(paths []string) {
+	s.topics = make([]slashCommand, 0, len(paths))
+	for _, p := range paths {
+		s.topics = append(s.topics, slashCommand{
+			Name: "/topic " + p,
+			Desc: "open topic",
+		})
+	}
 }
 
 // SetSkills updates the user-visible /skill:<name> completion entries.
@@ -357,6 +380,20 @@ func (s *slashSuggester) matches(input string) []slashCommand {
 		return nil
 	}
 	matchPrefix := strings.ToLower(input)
+	if strings.HasPrefix(matchPrefix, "/topic ") {
+		var out []slashCommand
+		for _, c := range topicSlashCommands {
+			if strings.HasPrefix(strings.ToLower(c.Name), matchPrefix) {
+				out = append(out, c)
+			}
+		}
+		for _, c := range s.topics {
+			if strings.HasPrefix(strings.ToLower(c.Name), matchPrefix) {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
 	if strings.HasPrefix(matchPrefix, "/session ") {
 		var out []slashCommand
 		for _, c := range sessionSlashCommands {

@@ -22,6 +22,7 @@ import (
 	"github.com/patriceckhart/zot/packages/agent/skills"
 	"github.com/patriceckhart/zot/packages/agent/swarm"
 	"github.com/patriceckhart/zot/packages/agent/tools"
+	"github.com/patriceckhart/zot/packages/agent/topics"
 	"github.com/patriceckhart/zot/packages/core"
 	"github.com/patriceckhart/zot/packages/provider"
 	"github.com/patriceckhart/zot/packages/provider/auth"
@@ -737,13 +738,13 @@ func runZotfileStartupPre(ctx context.Context, pre, cwd string, sandbox *tools.S
 // agent's registry and system prompt. Used after /reload-ext and after
 // .zot agent entry.pre installs new skills or extensions.
 // mutateRegistry, if non-nil, can inject session-specific tools (e.g. swarm_spawn).
-func refreshAgentToolsAndPrompt(args Args, sharedSandbox *tools.Sandbox, extToolAdapter ExtensionToolSource, ag *core.Agent, mutateRegistry func(core.Registry) core.Registry) {
+func refreshAgentToolsAndPrompt(args Args, sharedSandbox *tools.Sandbox, extToolAdapter ExtensionToolSource, ag *core.Agent, mutateRegistry func(core.Registry) core.Registry) string {
 	if ag == nil {
-		return
+		return ""
 	}
 	resolved, err := Resolve(args, true)
 	if err != nil {
-		return
+		return ""
 	}
 	if sharedSandbox != nil {
 		resolved.UseSandbox(sharedSandbox)
@@ -767,6 +768,32 @@ func refreshAgentToolsAndPrompt(args Args, sharedSandbox *tools.Sandbox, extTool
 		return reg
 	})
 	ag.SetSystem(resolved.SystemPrompt)
+	return resolved.SystemPrompt
+}
+
+// applyActiveTopic injects active topic tools into reg (if non-nil) and
+// returns basePrompt augmented with the active topic's prompt context.
+// If no topic is active, it returns basePrompt unchanged.
+func applyActiveTopic(ctx context.Context, store *topics.Store, toolkit *topics.Toolkit, reg core.Registry, basePrompt string) string {
+	if store == nil || toolkit == nil {
+		return basePrompt
+	}
+	relPath := toolkit.Active()
+	if relPath == "" {
+		return basePrompt
+	}
+	if reg != nil {
+		for _, tl := range toolkit.Tools() {
+			reg[tl.Name()] = tl
+		}
+	}
+	if promptCtx, err := topics.BuildPromptContext(ctx, store, relPath); err == nil && promptCtx != "" {
+		if basePrompt != "" {
+			return basePrompt + "\n\n" + promptCtx
+		}
+		return promptCtx
+	}
+	return basePrompt
 }
 
 // reloadResourcesAfterStartupPre reloads extensions (if any) and
@@ -1026,13 +1053,27 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		return a
 	}
 
+	topicStore := topics.NewStore(r.CWD)
+	topicToolkit := topics.NewToolkit(topicStore)
+	baseSystemPrompt := r.SystemPrompt
+	injectRuntimeTools := func(reg core.Registry) core.Registry {
+		reg = injectSwarmSpawn(reg)
+		if topicToolkit.Active() != "" {
+			for _, tl := range topicToolkit.Tools() {
+				reg[tl.Name()] = tl
+			}
+		}
+		return reg
+	}
+
 	buildAgentFrom := func(resolved Resolved, err error) (*core.Agent, string, string, error) {
 		if err != nil {
 			return nil, "", "", err
 		}
 		resolved.UseSandbox(sharedSandbox)
 		resolved.MergeExtensionTools(extToolAdapter)
-		injectSwarmSpawn(resolved.ToolRegistry)
+		resolved.ToolRegistry = injectSwarmSpawn(resolved.ToolRegistry)
+		resolved.SystemPrompt = applyActiveTopic(context.Background(), topicStore, topicToolkit, resolved.ToolRegistry, resolved.SystemPrompt)
 		return wireAgentExt(resolved), resolved.Provider, resolved.Model, nil
 	}
 
@@ -1055,7 +1096,8 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		}
 		resolved.UseSandbox(sharedSandbox)
 		resolved.MergeExtensionTools(extToolAdapter)
-		injectSwarmSpawn(resolved.ToolRegistry)
+		resolved.ToolRegistry = injectSwarmSpawn(resolved.ToolRegistry)
+		resolved.SystemPrompt = applyActiveTopic(context.Background(), topicStore, topicToolkit, resolved.ToolRegistry, resolved.SystemPrompt)
 		return wireAgentExt(resolved), resolved.Provider, resolved.Model, nil
 	}
 
@@ -1082,7 +1124,8 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		}
 		resolved.UseSandbox(sharedSandbox)
 		resolved.MergeExtensionTools(extToolAdapter)
-		injectSwarmSpawn(resolved.ToolRegistry)
+		resolved.ToolRegistry = injectSwarmSpawn(resolved.ToolRegistry)
+		resolved.SystemPrompt = applyActiveTopic(context.Background(), topicStore, topicToolkit, resolved.ToolRegistry, resolved.SystemPrompt)
 		return wireAgentExt(resolved), resolved.Provider, resolved.Model, nil
 	}
 
@@ -1105,15 +1148,105 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 	// refreshes so a stale one cannot overwrite a newer registry, and /cd
 	// holds it while changing args.
 	var refreshMu sync.Mutex
-	extMgr.SetOnReload(func() {
-		refreshMu.Lock()
-		defer refreshMu.Unlock()
-		current := liveInteractiveAgent(iv, ag)
+	refreshLiveToolsAndPrompt := func(current *core.Agent) {
 		if current == nil {
 			return
 		}
-		refreshAgentToolsAndPrompt(args, sharedSandbox, extToolAdapter, current, injectSwarmSpawn)
+		newBase := refreshAgentToolsAndPrompt(args, sharedSandbox, extToolAdapter, current, injectRuntimeTools)
+		if newBase != "" {
+			baseSystemPrompt = newBase
+		}
+		if topicToolkit.Active() != "" {
+			current.SetSystem(applyActiveTopic(context.Background(), topicStore, topicToolkit, nil, baseSystemPrompt))
+		}
+	}
+	extMgr.SetOnReload(func() {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+		refreshLiveToolsAndPrompt(liveInteractiveAgent(iv, ag))
 	})
+
+	setTopicRuntime := func(tctx context.Context, relPath string) error {
+		topicToolkit.SetActive(relPath)
+		current := liveInteractiveAgent(iv, ag)
+		if current == nil {
+			return nil
+		}
+		current.UpdateTools(func(cur core.Registry) core.Registry {
+			next := core.Registry{}
+			for k, v := range cur {
+				next[k] = v
+			}
+			for _, name := range topics.ToolNames() {
+				delete(next, name)
+			}
+			if relPath != "" {
+				for _, tl := range topicToolkit.Tools() {
+					next[tl.Name()] = tl
+				}
+			}
+			return next
+		})
+		refreshMu.Lock()
+		base := baseSystemPrompt
+		refreshMu.Unlock()
+		if relPath == "" {
+			current.SetSystem(base)
+			return nil
+		}
+		promptCtx, err := topics.BuildPromptContext(tctx, topicStore, relPath)
+		if err != nil {
+			return err
+		}
+		current.SetSystem(base + "\n\n" + promptCtx)
+		return nil
+	}
+	topicSave := func(tctx context.Context, relPath string) error {
+		current := liveInteractiveAgent(iv, ag)
+		if current == nil {
+			return fmt.Errorf("no active agent")
+		}
+		_, err := topics.Save(tctx, topics.RelayConfig{
+			Store:       topicStore,
+			RelPath:     relPath,
+			Client:      current.Client,
+			Model:       current.Model,
+			Messages:    current.Messages(),
+			MaxTokens:   current.MaxTokens,
+			Temperature: current.Temperature,
+		}, func() {
+			current.ResetTranscript()
+		})
+		return err
+	}
+
+	var initialTopic string
+	var initialTopicResumedSess string
+	var initialTopicResumedTurns int
+	sessArgs := args
+	if args.Topic != "" {
+		resolved, err := topicStore.ResolvePath(args.Topic)
+		if err != nil {
+			return fmt.Errorf("open topic %q: %w", args.Topic, err)
+		}
+		initialTopic = resolved
+	} else if args.Continue && topicStore.Exists() {
+		if latest, err := topicStore.Latest(); err == nil && latest != nil {
+			initialTopic = latest.Path
+		}
+	}
+	if initialTopic != "" {
+		sessArgs.Continue = false
+		if info, err := topicStore.Get(initialTopic); err == nil && info.Session != "" {
+			if found := core.FindSessionByID(agentSessionsRoot(ZotHome(), args), r.CWD, info.Session); found != "" {
+				sessArgs.Session = found
+				initialTopicResumedSess = info.Session
+			}
+		}
+		if sessArgs.Session == "" {
+			sessArgs.SessionName = topics.SessionAlias(initialTopic)
+		}
+	}
 
 	var sess *core.Session
 	freshSession := true
@@ -1125,9 +1258,15 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 	// races with a finishing turn could double-write or lose messages.
 	var persistMu sync.Mutex
 	if ag != nil {
-		sess, freshSession, _ = openOrCreateSessionState(args, r, ag, version)
+		sess, freshSession, _ = openOrCreateSessionState(sessArgs, r, ag, version)
 		if ag != nil {
 			sessBaselineMsgs = len(ag.Messages())
+			if initialTopic != "" {
+				if initialTopicResumedSess != "" {
+					initialTopicResumedTurns = len(ag.Messages())
+				}
+				_ = setTopicRuntime(ctx, initialTopic)
+			}
 		}
 	}
 	startExtensionSession(extMgr, ag, r.CWD, "")
@@ -1279,6 +1418,57 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 			swarmMgr.SetActiveSession(newSess.ID)
 		}
 		return nil
+	}
+
+	var openNamedSession func(name, providerName, model string) error
+	if !args.NoSess {
+		openNamedSession = func(name, providerName, model string) error {
+			alias, err := core.NormalizeSessionAlias(name)
+			if err != nil {
+				return err
+			}
+			persistMu.Lock()
+			alreadyCurrent := sess != nil && sess.Meta.Alias == alias
+			persistMu.Unlock()
+			if alreadyCurrent {
+				return nil
+			}
+			currentAg := liveInteractiveAgent(iv, ag)
+			if currentAg == nil {
+				return fmt.Errorf("no agent running; log in first")
+			}
+			newSess, msgs, _, err := core.OpenNamedSession(
+				agentSessionsRoot(ZotHome(), args), r.CWD, alias, providerName, model, version,
+			)
+			if err != nil {
+				return err
+			}
+			fullMsgCount := len(msgs)
+			msgs = trimMessagesForResume(msgs, 100)
+			persistMu.Lock()
+			if sess != nil {
+				writeNewTranscriptLocked(currentAg, sess, sessBaselineMsgs)
+				_ = sess.Close()
+			}
+			sess = newSess
+			currentAg.SetMessages(msgs)
+			bindAgentSession(currentAg, sess)
+			setZotSessionEnvironment(r, sess)
+			startExtensionSession(extMgr, currentAg, r.CWD, "session_switch")
+			if cum, last, uerr := core.SessionUsageDetail(newSess.Path); uerr == nil {
+				currentAg.SeedCost(cum)
+				currentAg.SeedLastTurnUsage(last)
+			}
+			sessBaselineMsgs = fullMsgCount
+			persistMu.Unlock()
+			if iv != nil {
+				iv.SetPinnedSkillsPending(false)
+			}
+			if swarmMgr != nil && newSess != nil {
+				swarmMgr.SetActiveSession(newSess.ID)
+			}
+			return nil
+		}
 	}
 
 	var newSession func(providerName, model string) error
@@ -1629,13 +1819,12 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		OnStartupPreDone: func() {
 			// entry.pre often installs skills/extensions; rediscover them
 			// before the user starts a model turn.
-			current := liveInteractiveAgent(iv, ag)
 			if extMgr != nil {
 				_ = extMgr.Reload(context.Background(), 2*time.Second)
 			}
-			if current != nil {
-				refreshAgentToolsAndPrompt(args, sharedSandbox, extToolAdapter, current, injectSwarmSpawn)
-			}
+			refreshMu.Lock()
+			defer refreshMu.Unlock()
+			refreshLiveToolsAndPrompt(liveInteractiveAgent(iv, ag))
 		},
 		AuthManager:                 mgr,
 		LlamaCPPConfig:              ResolveLlamaCPPConfig,
@@ -1654,7 +1843,17 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		CheckProviderEnabled:        CheckProviderEnabled,
 		NewSession:                  newSession,
 		LoadSession:                 loadSession,
-		ChangeCWD:                   changeCWD,
+		OpenNamedSession:            openNamedSession,
+		TopicStore:                  topicStore,
+		InitialTopic:                initialTopic,
+		InitialTopicResumedSession:  initialTopicResumedSess,
+		InitialTopicResumedTurns:    initialTopicResumedTurns,
+		FindSessionByID: func(id string) string {
+			return core.FindSessionByID(agentSessionsRoot(ZotHome(), args), r.CWD, id)
+		},
+		SetTopicRuntime: setTopicRuntime,
+		TopicSave:       topicSave,
+		ChangeCWD:       changeCWD,
 		CurrentSessionPath: func() string {
 			if sess == nil {
 				return ""

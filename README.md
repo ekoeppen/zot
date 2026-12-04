@@ -26,6 +26,7 @@ Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
 - user and extension themes via JSON; see [docs/themes.md](docs/themes.md).
 - standing instructions via `AGENTS.md` files (global and per-project); see [Persistent instructions](#persistent-instructions-agentsmd).
 - reusable instructions via `SKILL.md` files; see [docs/skills.md](docs/skills.md).
+- project-local, topic-centric memory in `.topics/` with ephemeral session buffers; see [docs/topics.md](docs/topics.md).
 - portable agents from local directories, `.zot` files, or temporary public GitHub downloads; see [docs/zotfiles.md](docs/zotfiles.md).
 - durable, crash-recoverable runs in a persistent local store via `zot continuous run`, or hosted for multiple clients with `zot continuous serve`, `zot continuous attach`, and `zot --continuous`. Interrupted tools are reported, never silently repeated; approvals, steering, budgets, and tasks are persisted. Stores are a local journal or SQLite file, or optionally an external PostgreSQL server (`--backend postgres`). Experimental, see [docs/continuous.md](docs/continuous.md).
 

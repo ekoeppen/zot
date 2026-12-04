@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -147,9 +148,7 @@ func initializeSession(f, lock *os.File, alias, cwd, providerName, model, versio
 	if err := s.writeLine(sessionLine{Type: "meta", Meta: &s.Meta}); err != nil {
 		f.Close()
 		_ = os.Remove(f.Name())
-		if lock != nil {
-			lock.Close()
-		}
+		removeSessionLock(lock)
 		return nil, err
 	}
 	return s, nil
@@ -462,14 +461,23 @@ func DeleteSession(path string) error {
 	if strings.TrimSpace(path) == "" {
 		return fmt.Errorf("session path is empty")
 	}
+	var lock *os.File
 	if sessionNeedsLock(path) {
-		lock, err := acquireSessionLock(path)
+		var err error
+		lock, err = acquireSessionLock(path)
 		if err != nil {
 			return err
 		}
-		defer lock.Close()
 	}
-	return os.Remove(path)
+	err := os.Remove(path)
+	if lock != nil {
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			removeSessionLock(lock)
+		} else {
+			_ = lock.Close()
+		}
+	}
+	return err
 }
 
 // DescribeSessions returns lightweight summaries for every session in
@@ -664,11 +672,16 @@ func PruneEmptySessions(root, cwd string) {
 		return
 	}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+		if e.IsDir() {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())
-		pruneEmptySession(p)
+		switch {
+		case strings.HasSuffix(e.Name(), ".jsonl"):
+			pruneEmptySession(p)
+		case strings.HasSuffix(e.Name(), ".jsonl.lock"):
+			pruneOrphanLock(p)
+		}
 	}
 }
 
@@ -795,18 +808,26 @@ func (s *Session) Close() error {
 	if s == nil || s.writer == nil {
 		return nil
 	}
-	if s.lock != nil {
-		defer s.lock.Close()
-		s.lock = nil
-	}
+	lock := s.lock
+	s.lock = nil
 	flushErr := s.buf.Flush()
 	closeErr := s.writer.Close()
 	s.writer = nil
+	removed := false
 	if s.freshFile && s.messagesAppended == 0 {
 		// Best-effort cleanup. We deliberately don't propagate the
 		// remove error: if it fails (file already gone, perms changed)
 		// the worst case is one stale empty file in the listing.
-		_ = os.Remove(s.Path)
+		if err := os.Remove(s.Path); err == nil || errors.Is(err, os.ErrNotExist) {
+			removed = true
+		}
+	}
+	if lock != nil {
+		if removed {
+			removeSessionLock(lock)
+		} else {
+			_ = lock.Close()
+		}
 	}
 	if flushErr != nil {
 		return flushErr

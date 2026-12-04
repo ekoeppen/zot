@@ -62,6 +62,7 @@ type Args struct {
 	Session     string
 	SessionName string
 	NoSess      bool
+	Topic       string
 
 	// Continuous attaches the interactive TUI to a running
 	// `zot continuous serve` host instead of executing in-process. The
@@ -364,6 +365,12 @@ func ParseArgs(in []string) (Args, error) {
 				return a, err
 			}
 			a.Session = v
+		case "--topic":
+			v, err := want(&i, arg)
+			if err != nil {
+				return a, err
+			}
+			a.Topic = v
 		case "--cwd":
 			v, err := want(&i, arg)
 			if err != nil {
@@ -413,8 +420,11 @@ func ParseArgs(in []string) (Args, error) {
 	if a.SessionName != "" && a.Mode == ModeRPC {
 		return a, fmt.Errorf("--session-name is not supported in rpc mode, where the client owns persistence")
 	}
-	if a.SessionName != "" && (a.Session != "" || a.Continue || a.Resume || a.NoSess) {
-		return a, fmt.Errorf("--session-name cannot be combined with --session, --continue, --resume, or --no-session")
+	if a.SessionName != "" && (a.Session != "" || a.Continue || a.Resume || a.NoSess || a.Topic != "") {
+		return a, fmt.Errorf("--session-name cannot be combined with --session, --continue, --resume, --no-session, or --topic")
+	}
+	if a.Topic != "" && (a.Session != "" || a.Resume) {
+		return a, fmt.Errorf("--topic cannot be combined with --session or --resume")
 	}
 	if a.Continuous != "" {
 		if a.Mode != ModeInteractive {
@@ -573,7 +583,8 @@ func printHelp(out *os.File, version string) {
 		row{"--system-prompt TEXT", "replace the default system prompt"},
 		row{"--append-system-prompt TEXT", "append to the system prompt (repeatable)"},
 		row{"--append-compaction-prompt TEXT", "append compaction instructions (repeatable)"},
-		row{"-c, --continue", "continue the most recent session for this cwd"},
+		row{"-c, --continue", "continue the latest topic (or most recent session if no .topics/)"},
+		row{"--topic PATH", "open a topic under .topics/ (path or unambiguous match)"},
 		row{"-r, --resume", "pick a session to resume"},
 		row{"--session PATH", "resume a specific session file"},
 		row{"-s, --session-name NAME", "create or resume a named session for this cwd"},
